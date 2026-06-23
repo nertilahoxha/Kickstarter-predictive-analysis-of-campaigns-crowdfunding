@@ -1,0 +1,349 @@
+---
+title: "RANDOM_FOREST"
+output:
+  pdf_document:
+    latex_engine: xelatex
+---
+
+
+```{r setup, include=TRUE}
+library(pROC)
+library(dplyr)
+library(forcats)    # MODIFICA: serve per fct_lump_n usato sopra
+library(pdp)
+library(randomForest)
+library(caret)
+setwd("C:\\Users\\nertila.hoxha\\Downloads")
+data <- read.csv("Kickstarter_2024-12_JOIN_modelli_50k (3).csv",
+                 sep=",", dec = ".",
+                 stringsAsFactors=TRUE, na.strings = "NA", row.names = 1)
+#summary(data)
+
+options(scipen = 999, digits = 3)  #visualizzazione senza notazione scientifica
+# summary(data)
+#head(data)  
+
+# Rimuovi le colonne 
+data$id <- NULL
+data$photo_present <- NULL
+data$created_at_year <- NULL
+
+# Crea variabile season
+data <- data %>%
+  mutate(
+    season = case_when(
+      created_at_month %in% c(12, 1, 2) ~ "Winter",
+      created_at_month %in% c(3, 4, 5)  ~ "Spring",
+      created_at_month %in% c(6, 7, 8)  ~ "Summer",
+      created_at_month %in% c(9, 10, 11) ~ "Autumn",
+      TRUE ~ "Sconosciuto"
+    )
+  )
+
+table_cat <- table(data$season, data$state)
+data$created_at_month <- NULL
+data$created_at_year <- NULL
+data$state <- as.factor(data$state)
+
+```
+
+```{r data_clean}
+# --- Seleziona le variabili ---
+num_vars <- c("goal_usd", "max_amount_usd", "min_amount_usd",
+              "rewards_count", "var_amount_usd", "campaign_duration",
+              "created_projects")
+
+cat_vars <- c("country","season","slug_category","slug_sub_category",
+              "prelaunch_activated","staff_pick","video_present")
+
+# --- Rimuovi righe con NA nelle numeriche ---
+data_clean <- data %>%
+  select(all_of(num_vars), all_of(cat_vars), state) %>%
+  na.omit()
+
+# --- Rimuovi righe celle vuote nelle categoriche ---
+for(col in cat_vars){
+  data_clean[[col]] <- as.character(data_clean[[col]])
+  data_clean[[col]][data_clean[[col]] %in% c("", "0")] <- "Other"
+}
+
+# --- Split train/test ---
+set.seed(1)
+idx <- createDataPartition(data_clean$state, p = 0.7, list = FALSE)
+train.df <- data_clean[idx, ]
+test.df  <- data_clean[-idx, ]
+
+# --- Converti categoriali in fattori ---
+for(col in cat_vars){
+  # Train
+  train.df[[col]] <- factor(train.df[[col]])
+  
+  # Test: sostituisci valori non presenti in train con "Other"
+  test.df[[col]] <- as.character(test.df[[col]])
+  test.df[[col]][!test.df[[col]] %in% levels(train.df[[col]])] <- "Other"
+  test.df[[col]] <- factor(test.df[[col]], levels = levels(train.df[[col]]))
+}
+
+# --- Riduzione sotto-categorie per slug_sub_category ---
+train.df$slug_sub_category <- fct_lump_n(train.df$slug_sub_category, n = 15, other_level = "Other")
+test.df$slug_sub_category  <- as.character(test.df$slug_sub_category)
+#factor levels in new data do not match those in training data 
+test.df$slug_sub_category[!test.df$slug_sub_category %in% levels(train.df$slug_sub_category)] <- "Other"
+test.df$slug_sub_category <- factor(test.df$slug_sub_category, levels = levels(train.df$slug_sub_category))
+
+# --- Target come fattore ---
+train.df$state <- factor(train.df$state)
+test.df$state  <- factor(test.df$state, levels = levels(train.df$state))
+
+# --- Controllo valori numerici ---
+for(col in num_vars){
+  train.df[[col]][!is.finite(train.df[[col]])] <- NA
+  test.df[[col]][!is.finite(test.df[[col]])]   <- NA
+}
+
+# Rimuovi eventuali righe con NA dopo pulizia
+train.df <- na.omit(train.df)
+test.df  <- na.omit(test.df)
+test.df$slug_sub_category <- NULL
+```
+
+
+
+```{r cars}
+set.seed(1)
+rf <- randomForest(state ~ ., data=train.df)
+
+# --- Visualizza importanza e OOB error ---
+plot(rf)
+varImpPlot(rf)
+
+```
+
+```{r random}
+# --- Predizioni sul test set ---
+pred_test <- predict(rf, newdata=test.df)
+table(pred_test, test.df$state)
+
+```
+
+```{r run del modello}
+# --- Tuning RF ---
+# --- Parametri da testare ---
+ntree_vals <- c(500, 1000)
+mtry_vals  <- c(3, 4)
+nodesize_vals <- c(10, 20)
+maxnodes_vals <- c(15, 20, 25)
+
+results_rf <- data.frame()
+
+# --- Ciclo tuning RF ---
+for(nt in ntree_vals){
+  for(m in mtry_vals){
+    for(ns in nodesize_vals){
+      for(mn in maxnodes_vals){
+        set.seed(1)
+        rf_model <- randomForest(state ~ ., data = train.df,
+                                 ntree = nt, mtry = m,
+                                 nodesize = ns, maxnodes = mn,
+                                 importance = TRUE)
+        
+        # Predizioni
+        pred_train <- predict(rf_model, newdata = train.df)
+        pred_test  <- predict(rf_model, newdata = test.df)
+        
+        # Accuracy e ASE (gestione NA)
+        acc_train <- mean(pred_train == train.df$state, na.rm = TRUE)
+        acc_test  <- mean(pred_test  == test.df$state, na.rm = TRUE)
+        
+        y_train_num <- as.numeric(train.df$state)
+        y_test_num  <- as.numeric(test.df$state)
+        ase_train <- mean((as.numeric(pred_train) - y_train_num)^2, na.rm = TRUE)
+        ase_test  <- mean((as.numeric(pred_test)  - y_test_num)^2, na.rm = TRUE)
+        
+        # Salva risultati
+        results_rf <- rbind(results_rf,
+                            data.frame(ntree = nt, mtry = m,
+                                       nodesize = ns, maxnodes = mn,
+                                       Accuracy_Train = acc_train,
+                                       Accuracy_Test  = acc_test,
+                                       ASE_Train      = ase_train,
+                                       ASE_Test       = ase_test,
+                                       stringsAsFactors = FALSE))
+      }
+    }
+  }
+}
+
+# --- Mostra risultati ---
+print(results_rf)
+
+```
+
+```{r miglior modello }
+# --- Analisi comparativa dei risultati ---
+# Calcolo differenze e ranking
+results_rf <- results_rf %>%
+  mutate(
+    Diff_Acc = abs(Accuracy_Train - Accuracy_Test),  # differenza accuratezza
+    Diff_ASE = abs(ASE_Train - ASE_Test),           # differenza ASE
+    Overfit_Score = Diff_Acc + Diff_ASE             # punteggio di overfitting
+  )
+
+# Ordina per Overfit_Score minimo
+best_model <- results_rf %>%
+  arrange(Overfit_Score) %>%
+  head(1)
+
+print("📊 MIGLIOR MODELLO NON OVERFITTATO:")
+print(best_model)
+
+
+```
+
+```{r ase}
+library(ggplot2)
+library(reshape2)
+library(dplyr)
+
+# --- Calcolo Error Rate ---
+results_rf$ErrorRate_Train <- 1 - results_rf$Accuracy_Train
+results_rf$ErrorRate_Test  <- 1 - results_rf$Accuracy_Test
+
+# --- Trova modello più bilanciato (minima differenza Train-Test) ---
+results_rf <- results_rf %>%
+  mutate(
+    Diff_Acc = abs(Accuracy_Train - Accuracy_Test),
+    Diff_ASE = abs(ASE_Train - ASE_Test),
+    Overfit_Score = Diff_Acc + Diff_ASE   # criterio per non overfitting
+  )
+
+best_model <- results_rf %>%
+  arrange(Overfit_Score) %>%
+  slice(1)
+
+# --- Colori ---
+col_train <- rgb(174,197,152,alpha = 220, maxColorValue = 255)
+col_test  <- rgb(201,175,56,alpha = 200, maxColorValue = 255)
+
+# --- Long format per ggplot ---
+results_long <- melt(results_rf,
+                     id.vars = c("ntree", "mtry", "nodesize", "maxnodes"),
+                     measure.vars = c("ErrorRate_Train", "ErrorRate_Test"),
+                     variable.name = "Set",
+                     value.name = "ErrorRate")
+
+results_long$Set <- factor(results_long$Set,
+                           levels = c("ErrorRate_Train", "ErrorRate_Test"),
+                           labels = c("Train", "Test"))
+
+# --- Grafico ---
+ggplot(results_long,
+       aes(x = ntree, y = ErrorRate, color = Set, linetype = Set)) +
+  geom_line(size = 1) +
+  geom_point(aes(shape = factor(mtry)), size = 3, alpha = 0.8) +
+  facet_grid(nodesize ~ maxnodes, labeller = label_both) +
+  # Evidenzia il miglior modello su entrambi i set
+  scale_color_manual(values = c("Train" = col_train, "Test" = col_test)) +
+  labs(
+    title = "Random Forest - Error Rate vs Numero di Alberi (ntree)",
+    subtitle = paste0("Miglior modello equilibrato: ntree=", best_model$ntree,
+                      ", mtry=", best_model$mtry,
+                      ", nodesize=", best_model$nodesize,
+                      ", maxnodes=", best_model$maxnodes),
+    x = "Numero di Alberi (ntree)",
+    y = "Error Rate",
+    color = "Dataset",
+    shape = "mtry"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title = element_text(face = "bold", size = 16),
+    strip.text = element_text(face = "bold"),
+    legend.position = "bottom",
+    panel.grid.minor = element_blank()
+  )
+
+
+```
+```{r Roc e auc }
+library(randomForest)
+library(pROC)
+
+# --- Miglior modello dal tuning ---
+ntree_best   <- best_model$ntree
+mtry_best    <- best_model$mtry
+nodesize_best <- best_model$nodesize
+maxnodes_best <- best_model$maxnodes
+
+# --- Allena il modello migliore ---
+set.seed(123)
+rf_best <- randomForest(
+  state ~ ., 
+  data = train.df,
+  ntree = ntree_best,
+  mtry = mtry_best,
+  nodesize = nodesize_best,
+  maxnodes = maxnodes_best,
+  importance = TRUE
+)
+
+# --- Probabilità classe positiva = 0 ---
+pred_train_prob <- predict(rf_best, newdata = train.df, type = "prob")[, "0"]
+pred_test_prob  <- predict(rf_best, newdata = test.df,  type = "prob")[, "0"]
+
+# --- ROC e AUC ---
+roc_train <- roc(response = train.df$state,
+                 predictor = pred_train_prob,
+                 levels = levels(train.df$state),
+                 positive = "0")
+
+roc_test <- roc(response = test.df$state,
+                predictor = pred_test_prob,
+                levels = levels(test.df$state),
+                positive = "0")
+
+auc_train <- auc(roc_train)
+auc_test  <- auc(roc_test)
+
+cat("AUC Train:", round(auc_train, 4), "\n")
+cat("AUC Test :", round(auc_test, 4), "\n")
+
+# --- Plot ROC stile KNN ---
+plot(roc_train, col = "blue", lwd = 3,
+     main = "ROC Curve - Random Forest (classe positiva = 0)",
+     xlab = "False Positive Rate (1 - Specificity)",
+     ylab = "True Positive Rate (Sensitivity)")
+lines(roc_test, col = "red", lwd = 3)
+abline(a = 0, b = 1, lty = 2, col = "gray")
+
+legend("bottomright",
+       legend = c(
+         paste("Train AUC =", round(auc_train,4)),
+         paste("Test AUC  =", round(auc_test,4))
+       ),
+       col = c("blue","red"), lwd = 3, bty = "n")
+```
+
+
+```{r matrice di confusione }
+library(caret)
+
+# --- Predizioni classi (non probabilità) ---
+pred_train_class <- predict(rf_best, newdata = train.df, type = "response")
+pred_test_class  <- predict(rf_best, newdata = test.df,  type = "response")
+
+cat("---- Confusion Matrix - TRAIN ----\n")
+# --- Confusion Matrix Train ---
+cm_train <- confusionMatrix(pred_train_class, train.df$state, positive = "0")
+cat("✅ Confusion Matrix - TRAIN\n")
+print(cm_train)
+
+cat("---- Confusion Matrix - TEST ----\n")
+# --- Confusion Matrix Test ---
+cm_test <- confusionMatrix(pred_test_class, test.df$state, positive = "0")
+cat("\n✅ Confusion Matrix - TEST\n")
+print(cm_test)
+
+```
+
+

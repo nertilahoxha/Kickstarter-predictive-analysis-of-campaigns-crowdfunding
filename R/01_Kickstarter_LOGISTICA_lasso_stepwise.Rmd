@@ -1,0 +1,783 @@
+---
+title: "Regressione_logistica_lasso_stepwise"
+output: pdf_document
+date: "2025-10-23"
+---
+
+Importo le librerie
+
+
+```{r setup, include=FALSE}
+options(scipen = 999)
+set.seed(123)
+rm(list = ls())
+
+# --- LIBRERIE ---
+library(caret)
+library(dplyr)
+library(forcats)
+library(car)
+library(glmnet)
+library(funModeling)
+library(pROC)
+```
+caret: 	Framework per machine learning in R — contiene train(), createDataPartition(), confusionMatrix().
+dplyr: Manipolazione dati (“tidy data”) — select(), mutate(), filter(), case_when().
+forcats:	Gestione dei fattori (categorie), utile per fct_lump_n() e re-leveling.
+car:	Analisi diagnostiche e regressione — fornisce vif() per controllare la multicollinearità.
+glmnet:	Implementa modelli penalizzati (LASSO, Ridge, Elastic Net).
+funModeling: Funzioni esplorative e diagnostiche per analisi descrittiva.
+pROC:	Calcolo e visualizzazione di curve ROC e AUC.
+
+```{r}
+# --- SETUP CARTELLA E DATI ---
+setwd("C:/Users/galbisini/OneDrive - Sopra Steria/Desktop/Master/R")
+data <- read.csv("Kickstarter_2024-12_JOIN_50k.csv")
+```
+
+```{r}
+# ================================================================
+# PREPROCESSING
+# ================================================================
+data <- data %>%
+  select(-id, -photo_present, -created_at_year) %>%
+  mutate(season = case_when(
+    created_at_month %in% c(12,1,2)  ~ "Winter",
+    created_at_month %in% c(3,4,5)   ~ "Spring",
+    created_at_month %in% c(6,7,8)   ~ "Summer",
+    created_at_month %in% c(9,10,11) ~ "Autumn",
+    TRUE ~ "Unknown"
+  )) %>%
+  select(-created_at_month)
+
+# Definizione variabili
+num_vars <- c("goal_usd", "max_amount_usd", "min_amount_usd", "rewards_count",
+              "var_amount_usd", "campaign_duration", "created_projects")
+cat_vars <- c("country", "season", "slug_category", "slug_sub_category",
+              "prelaunch_activated", "staff_pick", "video_present")
+
+# Conversione variabili categoriche e target
+data[cat_vars] <- lapply(data[cat_vars], as.factor)
+data$state <- factor(data$state, levels = c("0","1"), labels = c("failed","successful"))
+
+# Pulizia NA e valori vuoti
+data_clean <- data %>%
+  select(all_of(num_vars), all_of(cat_vars), state) %>%
+  na.omit() %>%
+  filter(if_all(all_of(cat_vars), ~ . != ""))
+nrow(data_clean)
+str(data_clean)
+```
+
+Rimuove dal dataset le variabili non utili al modello:
+
+id: un identificativo univoco, non informativo.
+
+photo_present: probabilmente già inglobato o irrilevante.
+
+created_at_year: l’anno di creazione del progetto, che potrebbe non essere utile o ridondante rispetto ad altre feature temporali.
+
+Risultato: il dataset data ha ora meno colonne, solo quelle rilevanti per l’analisi.
+
+Le funzioni di regressione (glm, caret::train, glmnet) non gestiscono bene i NA.
+
+Se restano valori mancanti, il modello salta righe o si blocca → errore.
+
+Pulire qui significa evitare crash in seguito.
+
+```{r}
+# --- SPLIT TRAIN/TEST ---
+idx <- createDataPartition(data_clean$state, p = 0.7, list = FALSE)
+train.df <- data_clean[idx, ]
+test.df  <- data_clean[-idx, ]
+nrow(train.df) / nrow(data_clean)   # dovrebbe essere circa 0.7
+nrow(test.df) / nrow(data_clean)    # circa 0.3
+prop.table(table(data_clean$state))
+prop.table(table(train.df$state))
+prop.table(table(test.df$state))
+
+```
+
+La funzione createDataPartition()
+
+Fa parte del pacchetto caret e serve per creare un campione di indici da usare come training set.
+È molto più intelligente di un semplice sample() perché:
+
+mantiene le proporzioni delle classi (stratified sampling),
+
+restituisce gli indici delle righe da usare per il training,
+
+ti consente di scegliere la percentuale di dati (p) da destinare al train.
+
+```{r}
+# --- RIMOZIONE OUTLIER (solo su TRAIN) ---
+numeriche <- c("goal_usd", "max_amount_usd", "min_amount_usd", "var_amount_usd")
+train_no_outliers <- train.df
+for (var in numeriche) {
+  Q1 <- quantile(train_no_outliers[[var]], 0.25)
+  Q3 <- quantile(train_no_outliers[[var]], 0.75)
+  IQR_val <- Q3 - Q1
+  lower <- Q1 - 1.5 * IQR_val
+  upper <- Q3 + 1.5 * IQR_val
+  train_no_outliers <- train_no_outliers %>%
+    filter(.data[[var]] >= lower, .data[[var]] <= upper)
+}
+nrow(train_no_outliers)
+str(train_no_outliers)
+```
+```{r}
+# --- LUMPING categorie rare (solo su train) ---
+train_no_outliers$slug_sub_category <- fct_lump_n(train_no_outliers$slug_sub_category, 15, other_level = "Other")
+train_no_outliers$country <- fct_lump_n(train_no_outliers$country, 5, other_level = "Other")
+str(train_no_outliers)
+```
+Facciamo il lumping delle categorie rare solo sul training set e poi applicare lo schema (livelli fattoriali) al test set.
+
+
+```{r}
+# Applica gli stessi livelli al test
+
+test.df$slug_sub_category <- as.character(test.df$slug_sub_category)
+test.df$slug_sub_category[!test.df$slug_sub_category %in% levels(train_no_outliers$slug_sub_category)] <- "Other"
+test.df$slug_sub_category <- factor(test.df$slug_sub_category, levels = levels(train_no_outliers$slug_sub_category))
+
+test.df$country <- as.character(test.df$country)
+test.df$country[!test.df$country %in% levels(train_no_outliers$country)] <- "Other"
+test.df$country <- factor(test.df$country, levels = levels(train_no_outliers$country))
+
+training <- train_no_outliers
+testing  <- test.df
+
+```
+Converte la colonna slug_sub_category del test set da factor a character, così da poter modificare i valori più facilmente (i factor hanno livelli fissi).
+Per ogni valore di slug_sub_category nel test set che non è presente tra i livelli del training set (cioè categorie mai viste o rare nel train), assegna il valore "Other".
+
+Questo assicura che tutte le categorie nuove o rare nel test siano mappate nella stessa categoria “Other” definita nel training.
+Riconverte la colonna in factor, impostando come livelli quelli usati nel training set (compreso “Other”).
+
+In questo modo il test set ha esattamente gli stessi livelli/fattori del training, garantendo coerenza.
+
+Stesso procedimento per country
+
+
+Contesto
+
+La multicollinearità è un problema in regressione (e altri modelli) dove alcune variabili predittive sono fortemente correlate tra loro. Questo può rendere instabili le stime dei coefficienti e compromettere interpretazioni e performance.
+
+
+```{r}
+# ================================================================
+# CONTROLLO MULTICOLLINEARITÀ
+# ================================================================
+x_num <- select(training, all_of(num_vars))
+corr_pred <- findCorrelation(cor(x_num), cutoff = 0.9)
+corr_pred
+if (length(corr_pred) > 0) {
+  cat("\nVariabili fortemente correlate rimosse:\n")
+  print(colnames(x_num)[corr_pred])
+  x_num <- x_num[, -corr_pred]
+}
+
+y_fake <- rnorm(nrow(x_num))
+df_tmp <- cbind(y_fake, x_num)
+mod_tmp <- lm(y_fake ~ ., data = df_tmp)
+
+vif_values <- vif(mod_tmp)
+tolerance  <- 1 / vif_values
+collinearity_df <- data.frame(
+  Variable = names(vif_values),
+  VIF = round(vif_values, 3),
+  TOL = round(tolerance, 3)
+)
+cat("\n--- Diagnosi collinearità (VIF e TOL) ---\n")
+print(collinearity_df)
+
+good_vars <- collinearity_df %>% filter(TOL > 0.25) %>% pull(Variable)
+good_vars
+num_vars_filt <- intersect(colnames(training), good_vars)
+num_vars_filt
+training_filt <- training[, c(num_vars_filt, cat_vars, "state")]
+```
+
+
+Seleziona solo le variabili numeriche dal dataset training.
+Calcola la matrice di correlazione delle variabili numeriche.
+
+Cerca coppie di variabili con correlazione superiore a 0.9 (valore di soglia alto, indica correlazioni forti).
+
+findCorrelation() restituisce gli indici delle colonne da rimuovere per ridurre la multicollinearità, eliminando una variabile tra quelle troppo correlate.
+
+Se ci sono variabili da rimuovere, le stampa e le elimina da x_num.
+Crea una variabile casuale y_fake (numeri casuali, distribuiti normalmente) della stessa lunghezza delle righe di x_num.
+
+Combina y_fake con le variabili numeriche filtrate in un dataframe df_tmp.
+
+Fitta un modello lineare di y_fake in funzione di tutte le variabili numeriche.
+Importante: qui non interessa il modello in sé, ma calcolare i VIF.
+
+Calcola i VIF (Variance Inflation Factor) per ogni variabile nel modello.
+
+Il VIF misura quanto la varianza di un coefficiente stimato è "gonfiata" dalla multicollinearità.
+
+La tolleranza è l’inverso del VIF: valori piccoli indicano alta collinearità.
+
+Crea un dataframe con i valori di VIF e tolleranza per ogni variabile.
+
+Lo stampa per diagnostica.
+
+Seleziona le variabili con tolleranza maggiore di 0.25 (soglia comune per scartare variabili molto collineari).
+
+Filtra le variabili numeriche nel training per mantenere solo quelle con tolleranza accettabile.
+
+Ricostruisce il dataset di training filtrato includendo queste variabili numeriche, tutte le variabili categoriche (cat_vars) e il target state.
+
+Rimuove variabili troppo correlate tra loro (correlazione > 0.9).
+
+Calcola VIF e tolleranza per diagnosticare la multicollinearità residua.
+
+Mantiene solo le variabili con tolleranza > 0.25 (ossia con bassa multicollinearità).
+
+Restituisce un dataset di training pronto per modelli più stabili e interpretabili.
+
+
+
+
+Regressione logistica base
+
+1. Contesto e input
+
+Qui stai facendo una regressione logistica di base per predire la variabile target state (esito di successo o fallimento della campagna Kickstarter).
+
+Il dataset usato è training_filt, cioè il training set filtrato tramite il controllo di multicollinearità (VIF e tolleranza), quindi contiene solo le variabili numeriche non collineari più tutte le variabili categoriali originali (cat_vars) e la variabile target state.
+
+trainControl() imposta il metodo di validazione incrociata.
+
+method = "cv" indica la validazione incrociata (cross-validation).
+
+number = 10 indica che userai 10 fold (cioè il training set viene suddiviso in 10 parti, ognuna usata a turno come test per validare il modello).
+
+summaryFunction = twoClassSummary fa in modo che la valutazione usi metriche specifiche per classificazione binaria (es. AUC, ROC).
+
+classProbs = TRUE indica di calcolare le probabilità di appartenenza alle classi (non solo le predizioni classiche).
+
+train() è la funzione di caret per allenare modelli.
+
+state ~ . indica che la variabile target è state e come predittori si usano tutte le altre colonne di training_filt.
+
+method = "glm" usa una regressione logistica (Generalized Linear Model con link logit).
+
+metric = "ROC" fa sì che l'ottimizzazione del modello avvenga massimizzando la curva ROC (AUC) durante la cross-validation.
+
+trControl = cvCtrl usa il controllo di cross-validation definito sopra.
+
+Stampa un sommario del modello addestrato con caret.
+
+summary(fit.lr$finalModel) fornisce il dettaglio dei coefficienti stimati, i valori p, e informazioni statistiche del modello.
+
+
+
+
+```{r}
+# ================================================================
+#  LOGISTIC REGRESSION BASE
+# ================================================================
+cvCtrl <- trainControl(method = "cv", number = 10,
+                       summaryFunction = twoClassSummary,
+                       classProbs = TRUE)
+
+fit.lr <- train(state ~ ., data = training_filt,
+                method = "glm", metric = "ROC",
+                trControl = cvCtrl)
+
+cat("\n--- Logistic Regression base ---\n")
+print(fit.lr)
+summary(fit.lr$finalModel)
+```
+
+Significato di ogni parte:
+1. "Generalized Linear Model"
+
+Indica il tipo di modello usato: una regressione logistica (GLM con link logit).
+
+2. 20257 samples
+
+Il numero totale di osservazioni (righe) usate per allenare il modello (il training set filtrato).
+
+3. 13 predictor
+
+Numero di variabili indipendenti (feature) usate nel modello (inclusi numeriche non collineari e categoriche trasformate).
+
+4. 2 classes: 'failed', 'successful'
+
+La variabile target state ha due classi (fallito vs successo).
+
+5. No pre-processing
+
+Nessuna trasformazione/preprocessing automatico (ad esempio scaling o normalizzazione) applicata dal train().
+
+6. Resampling: Cross-Validated (10 fold)
+
+Il modello è stato validato usando 10-fold cross-validation (training e test ripetuti 10 volte su sottoinsiemi diversi).
+
+7. Summary of sample sizes: 18231, 18232, ...
+
+Le dimensioni dei training fold durante la cross-validation (circa 18.2k campioni per ogni fold, poco meno del totale perché parte dei dati è tenuta come test fold).
+
+8. Resampling results:
+
+Qui trovi le metriche aggregate della cross-validation.
+
+ROC = 0.8799
+
+L'Area sotto la curva ROC (AUC), misura la capacità del modello di distinguere tra le due classi.
+
+Valore vicino a 0.88 è molto buono, significa che il modello ha ottima discriminazione tra successo e fallimento.
+
+Sens = 0.6749
+
+Sensibilità (o recall) misura la capacità di identificare correttamente i casi positivi (es. le campagne successful).
+
+Qui il modello cattura circa il 67.5% delle campagne di successo.
+
+Spec = 0.8734
+
+Specificità misura la capacità di identificare correttamente i casi negativi (campagne failed).
+
+Qui il modello riconosce correttamente l'87.3% delle campagne fallite.
+
+In sintesi
+
+Il modello ha ottima discriminazione complessiva (AUC quasi 0.88).
+
+È più preciso nel riconoscere i fallimenti (Specificità alta).
+
+Ha una sensibilità più bassa, cioè qualche campagna di successo non viene riconosciuta.
+
+Questo può essere tipico di dataset sbilanciati o di compromessi nella scelta della soglia di classificazione.
+
+
+
+Coefficients
+
+Per ogni variabile hai:
+
+Estimate: il coefficiente stimato nella regressione logistica.
+
+Std. Error: l’errore standard della stima, misura della variabilità.
+
+z value: coefficiente diviso errore standard (Estimate / Std. Error).
+
+Pr(>|z|): p-value associato al test che il coefficiente sia zero (nessun effetto).
+
+Come interpretare i coefficienti?
+
+In regressione logistica, il modello predice il log-odds di successo (classe "successful"):
+
+
+Se Estimate > 0, aumento della variabile aumenta la probabilità di successo.
+
+Se Estimate < 0, aumento della variabile diminuisce la probabilità di successo.
+
+Significatività
+
+Un p-value molto piccolo (tipicamente < 0.05) indica che la variabile ha un effetto statisticamente significativo.
+
+Un p-value grande indica che non si può rifiutare l'ipotesi che il coefficiente sia zero (nessun effetto).
+
+Alcuni esempi dal tuo output
+Intercept
+
+Estimate: 15.53, p=0.95 (non significativo)
+
+Intercetta alta ma non significativa: può succedere, l'importante è guardare le variabili.
+
+Variabili numeriche
+
+goal_usd: -0.000161, p << 0.001 (***)
+Un aumento di 1 unità in goal_usd riduce il log-odds di successo. Anche se coefficiente piccolo, è significativo.
+
+min_amount_usd: 0.021, p << 0.001 (***)
+Aumenta la probabilità di successo.
+
+rewards_count: 0.198, p << 0.001 (***)
+Più ricompense = più successo.
+
+campaign_duration: -0.0204, p << 0.001 (***)
+Durata campagna più lunga diminuisce successo.
+
+created_projects: 0.293, p << 0.001 (***)
+Chi ha creato più progetti ha più successo.
+
+Variabili categoriche (es. country)
+
+countryGB: 0.616, p = 0.0000023 (**)
+Campagne in Gran Bretagna hanno maggiore probabilità di successo rispetto a baseline (default level).
+
+countryMX: -0.393, p=0.016 (*)
+Campagne in Messico hanno meno probabilità di successo.
+
+countryCA, countryOther: non significative (p > 0.05).
+
+Categorie stagionali (season)
+
+seasonWinter: 0.158, p=0.004 (**):
+Campagne lanciate in inverno hanno più probabilità di successo rispetto alla baseline (autunno o altra stagione).
+
+seasonSpring, Summer: non significative.
+
+slug_category (categoria del progetto)
+
+slug_categorycrafts: -0.665, p << 0.001 (***)
+Progetti in "crafts" hanno probabilità minore di successo.
+
+slug_categorymusic: 0.758, p << 0.001 (***)
+Progetti musicali hanno probabilità maggiore.
+
+Altre categorie hanno significatività varia, alcune non significative.
+
+slug_sub_category
+
+Nota che molte sottocategorie hanno coefficienti molto grandi in valore assoluto ma p-value vicino a 1:
+probabilmente cause di multicollinearità o livello di riferimento.
+
+Variabili binarie (0/1)
+
+prelaunch_activated1: 0.957, p << 0.001 (***)
+Se la campagna è stata attivata in prelaunch, aumenta molto la probabilità di successo.
+
+staff_pick1: 2.283, p << 0.001 (***)
+Se la campagna è stata scelta dallo staff, grandissimo effetto positivo.
+
+video_present1: 0.474, p << 0.001 (***)
+Presenza di video aumenta la probabilità di successo.
+
+Deviance e AIC
+
+Null deviance: devianza del modello senza predittori (solo intercept).
+
+Residual deviance: devianza del modello con i predittori. Più è bassa, meglio è.
+
+AIC (Akaike Information Criterion): misura di qualità del modello, più basso è meglio.
+
+Riepilogo
+
+Variabili con *** (p < 0.001) sono molto affidabili e contribuiscono fortemente al modello.
+
+Variabili con p > 0.05 non sono statisticamente significative (es. countryCA, seasonSummer, slug_categorycomics).
+
+I coefficienti indicano la direzione e l'intensità dell'effetto sulla probabilità di successo.
+
+Alcune sottocategorie sembrano avere problemi (coef. molto grandi con errori enormi), probabilmente dovuti a bassa frequenza o multicollinearità.
+
+
+
+```{r}
+#VALUTAZIONE MODELLO LOGISTICO BASE (classe positiva = "failed")
+
+# Probabilità di fallimento
+train_prob_failed <- 1 - predict(fit.lr, training_filt, type = "prob")[, "successful"]
+test_prob_failed  <- 1 - predict(fit.lr, testing, type = "prob")[, "successful"]
+
+# Predizioni (soglia 0.5 sulla probabilità di failed)
+train_pred <- ifelse(train_prob_failed > 0.5, "failed", "successful") |> 
+  factor(levels = c("failed", "successful"))
+test_pred  <- ifelse(test_prob_failed > 0.5, "failed", "successful") |> 
+  factor(levels = c("failed", "successful"))
+
+# Accuracy e ASE
+train_acc <- mean(train_pred == training_filt$state)
+test_acc  <- mean(test_pred == testing$state)
+train_ase <- mean((as.numeric(training_filt$state == "failed") - train_prob_failed)^2)
+test_ase  <- mean((as.numeric(testing$state == "failed") - test_prob_failed)^2)
+
+# Risultati
+cat("\n--- VALUTAZIONE LOGISTIC REGRESSION BASE (Positiva = 'failed') ---\n")
+cat("Train Accuracy:", round(train_acc, 4), "\n")
+cat("Train ASE:", round(train_ase, 4), "\n")
+cat("Test Accuracy:", round(test_acc, 4), "\n")
+cat("Test ASE:", round(test_ase, 4), "\n")
+
+# Matrici di confusione
+cat("\n--- Confusion Matrix - TRAIN ---\n")
+print(confusionMatrix(train_pred, training_filt$state, positive = "failed"))
+cat("\n--- Confusion Matrix - TEST ---\n")
+print(confusionMatrix(test_pred, testing$state, positive = "failed"))
+
+# ROC e AUC (positiva = "failed")
+roc_train <- roc(response = training_filt$state,
+                 predictor = train_prob_failed,
+                 levels = c("successful", "failed"),
+                 direction = "<")
+
+roc_test <- roc(response = testing$state,
+                predictor = test_prob_failed,
+                levels = c("successful", "failed"),
+                direction = "<")
+
+plot(roc_train, col = "blue", main = "ROC Curve - Logistic Regression Base (Pos = failed)", lwd = 2)
+plot(roc_test, add = TRUE, col = "red", lwd = 2)
+legend("bottomright",
+       legend = c(paste("Train AUC =", round(auc(roc_train), 4)),
+                  paste("Test AUC =", round(auc(roc_test), 4))),
+       col = c("blue", "red"), lwd = 2)
+```
+
+
+Sintesi risultati modello logit base (positiva = "failed")
+
+Il modello di regressione logistica base mostra buone capacità predittive complessive, con:
+
+Accuratezza pari a 80,6% sul training set e 77,3% sul test set,
+segno che il modello generalizza bene e non soffre di overfitting.
+
+L’errore medio quadratico (ASE) aumenta leggermente nel test (da 0.132 a 0.176), come atteso, ma resta su valori contenuti.
+
+Capacità discriminante
+
+Il modello distingue discretamente tra progetti falliti e di successo, con:
+
+Sensibilità (recall) = 0.57 → riconosce circa il 57% dei progetti falliti.
+
+Specificità = 0.89 → identifica correttamente quasi il 90% dei progetti di successo.
+
+La balanced accuracy è pari a circa 0.73, quindi il modello mantiene un buon equilibrio tra i due tipi di errore.
+
+Interpretazione delle matrici di confusione
+
+In training, il modello riconosce bene sia i fallimenti che i successi (sensibilità 0.68, specificità 0.87).
+
+In test, perde un po’ di capacità nel riconoscere i fallimenti, ma resta stabile nella previsione dei successi.
+Ciò indica una buona generalizzazione ma una leggera tendenza a sottostimare i fallimenti (è “conservativo”).
+
+Conclusione
+
+Il modello:
+
+Fornisce predizioni affidabili (accuracy > 0.75) e coerenti tra training e test.
+
+È più bravo a riconoscere i progetti di successo che quelli falliti.
+
+È adatto a stimare la probabilità di fallimento di un progetto Kickstarter, anche se potrebbe essere migliorato per aumentare la sensibilità (ad esempio, abbassando la soglia decisionale da 0.5 a 0.4 o 0.3).
+
+
+
+
+
+
+```{r}
+
+# ================================================================
+#  LASSO (glmnet) con dummy coerenti
+# ================================================================
+
+# Creazione matrice dummy coerente con glmnet
+x_train <- model.matrix(state ~ ., data = training_filt)[, -1]  # rimuove l'intercetta
+y_train <- training_filt$state
+
+# Cross-validation per scegliere il lambda ottimale
+cv.lasso <- cv.glmnet(x_train, y_train, family = "binomial", alpha = 1, type.measure = "auc")
+
+# Plot curva CV
+plot(cv.lasso)
+cat("\nLambda.min =", cv.lasso$lambda.min, " | Lambda.1se =", cv.lasso$lambda.1se, "\n")
+
+# Coefficienti non nulli al lambda ottimale
+coef_lasso <- coef(cv.lasso, s = "lambda.min")
+selected <- rownames(coef_lasso)[which(coef_lasso != 0)]
+selected <- selected[selected != "(Intercept)"]
+
+cat("\nVariabili selezionate dalla LASSO:\n")
+print(selected)
+
+# ================================================================
+#  Logistic Regression su variabili selezionate dalla LASSO
+# ================================================================
+
+# Ricrea dataset solo con le variabili selezionate
+lasso_df <- as.data.frame(x_train)[, selected, drop = FALSE]
+lasso_df$state <- y_train
+
+# Stima modello logistico base
+fit.lr_selLasso <- glm(state ~ ., data = lasso_df, family = binomial)
+
+cat("\n--- Logistic Regression su variabili selezionate da LASSO ---\n")
+summary(fit.lr_selLasso)
+
+
+```
+
+
+
+```{r}
+# Assumendo che il modello di regressione logistica su variabili selezionate dalla LASSO sia 'fit.lr_selLasso'
+
+# ================================================================
+# VALUTAZIONE MODELLO LOGISTICO BASE (classe positiva = "failed")
+# ================================================================
+
+# Matrici dummy coerenti per training e testing (solo variabili selezionate)
+x_train_sel <- as.data.frame(x_train)[, selected, drop = FALSE]
+x_test_sel <- as.data.frame(model.matrix(state ~ ., data = testing)[, -1])[, selected, drop = FALSE]
+
+# Probabilità di fallimento sul training e test set
+train_prob_failed <- 1 - predict(fit.lr_selLasso, newdata = x_train_sel, type = "response")
+test_prob_failed  <- 1 - predict(fit.lr_selLasso, newdata = x_test_sel, type = "response")
+
+# Predizioni (soglia 0.5 sulla probabilità di failed)
+train_pred <- ifelse(train_prob_failed > 0.5, "failed", "successful") |> 
+  factor(levels = c("failed", "successful"))
+test_pred  <- ifelse(test_prob_failed > 0.5, "failed", "successful") |> 
+  factor(levels = c("failed", "successful"))
+
+# Accuracy e ASE
+train_acc <- mean(train_pred == training_filt$state)
+test_acc  <- mean(test_pred == testing$state)
+train_ase <- mean((as.numeric(training_filt$state == "failed") - train_prob_failed)^2)
+test_ase  <- mean((as.numeric(testing$state == "failed") - test_prob_failed)^2)
+
+# Risultati
+cat("\n--- VALUTAZIONE LOGISTIC REGRESSION BASE (Positiva = 'failed') ---\n")
+cat("Train Accuracy:", round(train_acc, 4), "\n")
+cat("Train ASE:", round(train_ase, 4), "\n")
+cat("Test Accuracy:", round(test_acc, 4), "\n")
+cat("Test ASE:", round(test_ase, 4), "\n")
+
+# Matrici di confusione
+library(caret)
+cat("\n--- Confusion Matrix - TRAIN ---\n")
+print(confusionMatrix(train_pred, training_filt$state, positive = "failed"))
+cat("\n--- Confusion Matrix - TEST ---\n")
+print(confusionMatrix(test_pred, testing$state, positive = "failed"))
+
+# ROC e AUC (positiva = "failed")
+library(pROC)
+roc_train <- roc(response = training_filt$state,
+                 predictor = train_prob_failed,
+                 levels = c("successful", "failed"),
+                 direction = "<")
+
+roc_test <- roc(response = testing$state,
+                predictor = test_prob_failed,
+                levels = c("successful", "failed"),
+                direction = "<")
+
+plot(roc_train, col = "blue", main = "ROC Curve - Logistic Regression Base (Pos = failed)", lwd = 2)
+plot(roc_test, add = TRUE, col = "red", lwd = 2)
+legend("bottomright",
+       legend = c(paste("Train AUC =", round(auc(roc_train), 4)),
+                  paste("Test AUC =", round(auc(roc_test), 4))),
+       col = c("blue", "red"), lwd = 2)
+
+```
+
+
+
+```{r}
+library(caret)
+library(pROC)
+
+# Funzione helper per ASE
+ase_calc <- function(true_labels, predicted_probs, positive_class = "failed") {
+  true_bin <- as.numeric(true_labels == positive_class)
+  mean((true_bin - predicted_probs)^2)
+}
+
+# --- Probabilità e predizioni per Logistic Regression Base (caret) ---
+train_prob_lr_successful <- predict(fit.lr, newdata = training_filt, type = "prob")[, "successful"]
+test_prob_lr_successful  <- predict(fit.lr, newdata = testing, type = "prob")[, "successful"]
+
+train_prob_lr_failed <- 1 - train_prob_lr_successful
+test_prob_lr_failed  <- 1 - test_prob_lr_successful
+
+train_pred_lr <- factor(ifelse(train_prob_lr_failed > 0.5, "failed", "successful"), levels = c("failed", "successful"))
+test_pred_lr  <- factor(ifelse(test_prob_lr_failed > 0.5,  "failed", "successful"), levels = c("failed", "successful"))
+
+# --- Logistic Regression LASSO: costruzione matrici dummy coerenti per train e test ---
+
+# x_train è la matrice dummy training usata per LASSO (senza intercetta)
+# selected sono le variabili selezionate da LASSO (esclusa intercept)
+# fit.lr_selLasso è modello glm logistic su queste variabili
+
+# Prepara dataset LASSO train e test con sole variabili selezionate
+x_train_sel <- as.data.frame(x_train)[, selected, drop = FALSE]
+x_train_sel$state <- y_train
+
+x_test <- model.matrix(state ~ ., data = testing)[, -1]  # matrice dummy test senza intercetta
+x_test_sel <- as.data.frame(x_test)[, selected, drop = FALSE]
+
+# Probabilità predicted da modello glm logistic LASSO
+train_prob_lasso_failed <- 1 - predict(fit.lr_selLasso, newdata = x_train_sel, type = "response")
+test_prob_lasso_failed  <- 1 - predict(fit.lr_selLasso, newdata = x_test_sel, type = "response")
+
+train_pred_lasso <- factor(ifelse(train_prob_lasso_failed > 0.5, "failed", "successful"), levels = c("failed", "successful"))
+test_pred_lasso  <- factor(ifelse(test_prob_lasso_failed > 0.5,  "failed", "successful"), levels = c("failed", "successful"))
+
+# --- Calcolo Accuracy ---
+acc_train_lr    <- mean(train_pred_lr == training_filt$state)
+acc_test_lr     <- mean(test_pred_lr == testing$state)
+
+acc_train_lasso <- mean(train_pred_lasso == training_filt$state)
+acc_test_lasso  <- mean(test_pred_lasso == testing$state)
+
+# --- Calcolo ASE ---
+ase_train_lr    <- ase_calc(training_filt$state, train_prob_lr_failed, positive_class = "failed")
+ase_test_lr     <- ase_calc(testing$state, test_prob_lr_failed, positive_class = "failed")
+
+ase_train_lasso <- ase_calc(training_filt$state, train_prob_lasso_failed, positive_class = "failed")
+ase_test_lasso  <- ase_calc(testing$state, test_prob_lasso_failed, positive_class = "failed")
+
+# --- Stampa risultati ---
+cat("\n==========================================\n")
+cat("  Logistic Regression Base\n")
+cat("==========================================\n")
+cat("Train Accuracy:", round(acc_train_lr, 4), "\n")
+cat("Train ASE:", round(ase_train_lr, 4), "\n")
+cat("Test Accuracy:", round(acc_test_lr, 4), "\n")
+cat("Test ASE:", round(ase_test_lr, 4), "\n")
+cat("\n--- Confusion Matrix TRAIN ---\n")
+print(confusionMatrix(train_pred_lr, training_filt$state, positive = "failed"))
+cat("\n--- Confusion Matrix TEST ---\n")
+print(confusionMatrix(test_pred_lr, testing$state, positive = "failed"))
+
+cat("\n==========================================\n")
+cat("  Logistic Regression LASSO\n")
+cat("==========================================\n")
+cat("Train Accuracy:", round(acc_train_lasso, 4), "\n")
+cat("Train ASE:", round(ase_train_lasso, 4), "\n")
+cat("Test Accuracy:", round(acc_test_lasso, 4), "\n")
+cat("Test ASE:", round(ase_test_lasso, 4), "\n")
+cat("\n--- Confusion Matrix TRAIN ---\n")
+print(confusionMatrix(train_pred_lasso, training_filt$state, positive = "failed"))
+cat("\n--- Confusion Matrix TEST ---\n")
+print(confusionMatrix(test_pred_lasso, testing$state, positive = "failed"))
+
+# --- ROC e AUC ---
+roc_lr <- roc(response = testing$state,
+              predictor = test_prob_lr_failed,
+              levels = c("successful", "failed"),
+              direction = "<")
+
+roc_lasso <- roc(response = testing$state,
+                 predictor = test_prob_lasso_failed,
+                 levels = c("successful", "failed"),
+                 direction = "<")
+
+plot(roc_lr, col = "green", main = "ROC Curve - Logistic Regression vs LASSO (Pos = failed)", lwd = 2)
+plot(roc_lasso, add = TRUE, col = "red", lwd = 2)
+legend("bottomright", legend = c(
+  paste("Logistic Base AUC =", round(auc(roc_lr), 4)),
+  paste("LASSO AUC =", round(auc(roc_lasso), 4))
+), col = c("green", "red"), lwd = 2)
+
+```
+
+
+
+
+
+
+
+
+
+
+

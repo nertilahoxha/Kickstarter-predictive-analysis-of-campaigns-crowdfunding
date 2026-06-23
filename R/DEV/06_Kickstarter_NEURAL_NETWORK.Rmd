@@ -1,0 +1,419 @@
+---
+title: "Neural"
+output: html_document
+date: "2025-10-22"
+---
+
+```{r 01}
+
+rm(list=ls())
+library(rpart)
+library(rpart.plot)
+library(caret)
+library(pROC)
+library(dplyr)
+library(forcats)
+library(kernlab)
+library(neuralnet)
+library(randomForest)
+library(PRROC)  # Precision-Recall
+
+# ============================
+# Config
+# ============================
+FOCUS_ON_FAILURES <- TRUE   # TRUE = classe positiva "0" nelle metriche
+
+setwd("H:\\Il mio Drive\\Kickstarter_Machine Learning\\coding_R")
+data <- read.csv("Kickstarter_2024-12_JOIN_50k.csv",
+                 sep = ",", dec=".", stringsAsFactors = TRUE)
+
+```
+
+```{r 02}
+
+# ============================
+# Pulizia base
+# ============================
+data$id <- NULL
+data$photo_present <- NULL
+data$created_at_year <- NULL
+
+data <- data %>%
+  mutate(
+    season = case_when(
+      created_at_month %in% c(12, 1, 2)  ~ "Winter",
+      created_at_month %in% c(3, 4, 5)   ~ "Spring",
+      created_at_month %in% c(6, 7, 8)   ~ "Summer",
+      created_at_month %in% c(9, 10, 11) ~ "Autumn",
+      TRUE ~ "Sconosciuto"
+    )
+  )
+data$created_at_month <- NULL
+
+# Assicura che state sia 0/1
+stopifnot(all(data$state %in% c(0,1)))
+
+# ============================
+# Droppa righe con slug_sub_category vuota
+# ============================
+if ("slug_sub_category" %in% names(data)) {
+  data$slug_sub_category <- as.character(data$slug_sub_category)
+  data$slug_sub_category <- trimws(data$slug_sub_category)
+  data$slug_sub_category[data$slug_sub_category == ""] <- NA
+  data$slug_sub_category <- factor(data$slug_sub_category)
+  data <- data[!is.na(data$slug_sub_category), ]
+}
+
+```
+
+
+```{r 03}
+# ============================
+# Train/Test split (stratificato su state)
+# ============================
+set.seed(123)
+idx <- createDataPartition(data$state, p = 0.7, list = FALSE)
+train.df <- data[idx, ]
+test.df  <- data[-idx, ]
+
+```
+
+
+```{r 04}
+
+# ============================
+# Outlier handling (IQR winsorization) SOLO sul TRAIN
+# ============================
+NUM_OUTLIER_COLS <- intersect(
+  c("goal_usd", "min_amount_usd", "max_amount_usd", "var_amount_usd"),
+  names(train.df)
+)
+iqr_k <- 1.5
+
+winsorize_by_train <- function(train_vec, test_vec, k = 1.5) {
+  x_train <- train_vec
+  if (!is.numeric(x_train)) x_train <- suppressWarnings(as.numeric(as.character(x_train)))
+  if (all(is.na(x_train)) || length(na.omit(unique(x_train))) <= 1) {
+    return(list(train = train_vec, test = test_vec, bounds = c(NA, NA)))
+  }
+  Q1 <- quantile(x_train, 0.25, na.rm = TRUE)
+  Q3 <- quantile(x_train, 0.75, na.rm = TRUE)
+  IQR_value <- Q3 - Q1
+  lower <- Q1 - k * IQR_value
+  upper <- Q3 + k * IQR_value
+  
+  cap <- function(v, lo, up) {
+    xv <- v
+    if (!is.numeric(xv)) xv <- suppressWarnings(as.numeric(as.character(xv)))
+    xv[xv < lo] <- lo
+    xv[xv > up] <- up
+    xv
+  }
+  list(
+    train = cap(train_vec, lower, upper),
+    test  = cap(test_vec,  lower, upper),
+    bounds = c(lower, upper)
+  )
+}
+
+for (col in NUM_OUTLIER_COLS) {
+  res <- winsorize_by_train(train.df[[col]], test.df[[col]], k = iqr_k)
+
+  # Se non ci sono bounds validi (variabile costante/NA), salta la winsorizzazione
+  if (all(is.na(res$bounds))) {
+    cat(sprintf("[OUTLIER] %s: variabile costante/NA -> nessuna modifica\n", col))
+    next
+  }
+
+  train.df[[col]] <- res$train
+  test.df[[col]]  <- res$test  # <-- qui era il refuso (res@test)
+
+  cat(sprintf("[OUTLIER] %s winsorizzata: [%.4f, %.4f]\n",
+              col, res$bounds[1], res$bounds[2]))
+}
+
+
+```
+
+
+```{r 05}
+# ============================
+# Lumping richiesto + allineamento livelli
+# ============================
+if ("slug_sub_category" %in% names(train.df)) {
+  train.df$slug_sub_category <- fct_lump_n(train.df$slug_sub_category, n = 15, other_level = "Other")
+  test.df$slug_sub_category  <- as.character(test.df$slug_sub_category)  
+  #test.df$slug_sub_category  <- fct_lump_n(test.df$slug_sub_category,  n = 15, other_level = "Other")
+  #test.df$slug_sub_category  <- factor(test.df$slug_sub_category, levels = levels(train.df$slug_sub_category))
+  #test.df$slug_sub_category  <- fct_explicit_na(test.df$slug_sub_category, na_level = "Other")
+  #test.df$slug_sub_category  <- factor(test.df$slug_sub_category, levels = levels(train.df$slug_sub_category))
+  
+  #factor levels in new data do not match those in training data 
+  test.df$slug_sub_category[!test.df$slug_sub_category %in% levels(train.df$slug_sub_category)] <- "Other"
+  test.df$slug_sub_category <- factor(test.df$slug_sub_category, levels = levels(train.df$slug_sub_category))
+  
+}
+
+if ("country" %in% names(train.df)) {
+  train.df$country <- fct_lump_n(train.df$country, n = 5, other_level = "Other")
+  test.df$country  <- as.character(test.df$country)
+  
+  #test.df$country  <- fct_lump_n(test.df$country,  n = 5, other_level = "Other")
+  #test.df$country  <- factor(test.df$country, levels = levels(train.df$country))
+  #test.df$country  <- fct_explicit_na(test.df$country, na_level = "Other")
+  #test.df$country  <- factor(test.df$country, levels = levels(train.df$country))
+  
+  test.df$country[!test.df$country %in% levels(train.df$country)] <- "Other"
+  test.df$country <- factor(test.df$country, levels = levels(train.df$country))
+  
+  
+}
+
+```
+
+
+```{r 06}
+# ============================
+# Selezione variabili via Random Forest (su train)
+# ============================
+rf_train <- train.df
+rf_train$state_fac <- factor(rf_train$state, levels = c(0,1), labels = c("failed","successful"))
+
+set.seed(123)
+rf <- randomForest(state_fac ~ .,
+                   data = subset(rf_train, select = -state),
+                   importance = TRUE)
+
+vi <- rf$importance[, 4]                 # MeanDecreaseGini
+vi <- vi[order(vi, decreasing = TRUE)]
+top_vars <- names(head(vi, 5))           
+print(top_vars)
+
+# Dataset ridotto a top_vars + state
+final_train <- train.df[, c(top_vars, "state")]
+final_test  <- test.df[,  c(top_vars, "state")]
+
+```
+
+
+```{r 07}
+
+# ============================
+# One-hot (fit sul TRAIN) + applicazione al TEST
+# ============================
+dmy <- dummyVars(~ ., data = final_train[, setdiff(names(final_train),"state")], fullRank = TRUE)
+X_train <- data.frame(predict(dmy, newdata = final_train))
+X_test  <- data.frame(predict(dmy, newdata = final_test))
+
+y_train <- final_train$state
+y_test  <- final_test$state
+
+
+```
+
+
+```{r 08}
+
+# ============================
+# rimozione delle variabili a varianza quasi zero prima del preProcess
+# ============================
+
+nzv <- nearZeroVar(X_train, saveMetrics = TRUE)
+if (any(nzv$nzv)) {
+  drop_cols <- rownames(nzv)[nzv$nzv]
+  X_train <- X_train[, setdiff(names(X_train), drop_cols), drop = FALSE]
+  X_test  <- X_test[,  setdiff(names(X_test),  drop_cols), drop = FALSE]
+  cat("Rimosse NZV:", paste(drop_cols, collapse=", "), "\n")
+}
+
+
+```
+
+```{r 09}
+
+# ============================
+# Preprocess numerico (fit sul TRAIN) + applicazione al TEST
+# ============================
+preProc_final <- preProcess(X_train, method = c("YeoJohnson","center","scale"))
+X_train_s <- predict(preProc_final, X_train)
+X_test_s  <- predict(preProc_final, X_test)
+
+# eventuali NA -> 0
+X_train_s[is.na(X_train_s)] <- 0
+X_test_s[is.na(X_test_s)]   <- 0
+
+```
+
+```{r 10}
+# ============================
+# Prepara dataset per neuralnet
+# ============================
+train_nn_pp <- cbind(X_train_s, y = y_train)
+test_nn_pp  <- cbind(X_test_s,  y = y_test)
+
+names(train_nn_pp) <- make.names(names(train_nn_pp))
+names(test_nn_pp)  <- make.names(names(test_nn_pp))
+
+features <- setdiff(names(train_nn_pp), "y")
+f <- as.formula(paste("y ~", paste(features, collapse = " + ")))
+
+```
+
+```{r 11}
+
+# ============================
+# Modello Neural Network
+# ============================
+set.seed(123)
+
+nn <- neuralnet(f,
+                data = train_nn_pp,
+                hidden = 1,
+                act.fct = "logistic",
+                err.fct = "ce",
+                linear.output = FALSE,
+                algorithm = "backprop",
+                learningrate = 0.005,   # o 0.001 se instabile
+                threshold = 0.02,       # prova anche 0.015 o 0.01
+                stepmax  = 5e6,
+                lifesign = "minimal",
+                rep = 2)
+
+print(nn$result.matrix)
+```
+```{r 12}
+# ============================
+# Predizioni probabilistiche e classi (robuste)
+# ============================
+
+# 1) Allinea esattamente le colonne viste dal modello
+x_cols <- colnames(nn$covariate)
+
+x_train <- train_nn_pp[, x_cols, drop = FALSE]
+x_test  <- test_nn_pp[,  x_cols, drop = FALSE]
+
+# 2) Garantisci tutto numerico
+to_numeric_df <- function(df) {
+  df[] <- lapply(df, function(col) {
+    if (is.factor(col)) as.numeric(as.character(col))
+    else if (is.character(col)) as.numeric(col)
+    else col
+  })
+  df
+}
+x_train <- to_numeric_df(x_train)
+x_test  <- to_numeric_df(x_test)
+
+stopifnot(all(sapply(x_train, is.numeric)))
+stopifnot(all(sapply(x_test,  is.numeric)))
+stopifnot(identical(colnames(x_train), colnames(x_test)))
+
+# 3) Predizioni p(classe=1)
+pred_train_prob_1 <- neuralnet::compute(nn, x_train)$net.result[, 1]
+pred_test_prob_1  <- neuralnet::compute(nn, x_test)$net.result[, 1]
+
+# 4) Probabilità della classe positiva richiesta
+pred_train_prob_pos <- if (FOCUS_ON_FAILURES) (1 - pred_train_prob_1) else pred_train_prob_1
+pred_test_prob_pos  <- if (FOCUS_ON_FAILURES) (1 - pred_test_prob_1)  else pred_test_prob_1
+
+# 5) Classi dalla probabilità della CLASSE 1 (soglia 0.5)
+pred_train_class <- ifelse(pred_train_prob_1 > 0.5, 1, 0)
+pred_test_class  <- ifelse(pred_test_prob_1  > 0.5, 1, 0)
+
+
+```
+```{r 13}
+
+# ============================
+# Metriche base
+# ============================
+acc_train <- mean(pred_train_class == y_train)
+acc_test  <- mean(pred_test_class  == y_test)
+cat("Accuratezza Train:", round(acc_train, 4), "\n")
+cat("Accuratezza Test :", round(acc_test, 4), "\n")
+
+# ============================
+# Confusion Matrix (TRAIN & TEST)
+# ============================
+pos_label <- if (FOCUS_ON_FAILURES) "0" else "1"
+
+cm_train <- confusionMatrix(
+  factor(pred_train_class, levels = c(0,1)),
+  factor(y_train,          levels = c(0,1)),
+  positive = pos_label
+)
+cm_test <- confusionMatrix(
+  factor(pred_test_class, levels = c(0,1)),
+  factor(y_test,         levels = c(0,1)),
+  positive = pos_label
+)
+
+cat("\n---- Confusion Matrix - TRAIN ----\n"); print(cm_train)
+cat("\n---- Confusion Matrix - TEST ----\n");  print(cm_test)
+
+```
+```{r 14}
+# ============================
+# ROC & AUC (TRAIN & TEST) – stessa figura
+# ============================
+roc_train <- roc(response = y_train,
+                 predictor = pred_train_prob_pos,
+                 levels = c(0,1),
+                 direction = "<",
+                 quiet = TRUE)
+roc_test  <- roc(response = y_test,
+                 predictor = pred_test_prob_pos,
+                 levels = c(0,1),
+                 direction = "<",
+                 quiet = TRUE)
+
+auc_train <- auc(roc_train); auc_test <- auc(roc_test)
+cat(sprintf("\nAUC Train (pos=%s): %.4f\n", pos_label, auc_train))
+cat(sprintf("AUC Test  (pos=%s): %.4f\n\n", pos_label, auc_test))
+
+# Plot ROC sovrapposte
+png(sprintf("roc_nn_pos%s.png", pos_label), width = 1000, height = 800, res = 120)
+plot(roc_train, col = "blue", lwd = 3,
+     main = sprintf("Neural Net - ROC (pos=%s)", pos_label))
+lines(roc_test, col = "red", lwd = 3)
+abline(a = 0, b = 1, lty = 2, col = "gray")
+legend("bottomright",
+       legend = c(paste0("Train AUC = ", round(auc_train,4)),
+                  paste0("Test  AUC = ", round(auc_test,4))),
+       col = c("blue","red"), lwd = 3, bty = "n")
+dev.off()
+
+```
+
+```{r 15}
+# ============================
+# (Opzionale) Brier/ASE
+# ============================
+y_train_pos <- if (FOCUS_ON_FAILURES) 1 - y_train else y_train
+y_test_pos  <- if (FOCUS_ON_FAILURES) 1 - y_test  else y_test
+
+brier_train_pos <- mean( (y_train_pos - pred_train_prob_pos)^2 )
+brier_test_pos  <- mean( (y_test_pos  - pred_test_prob_pos )^2 )
+cat(sprintf("Brier/ASE Train (pos=%s): %.6f\n", pos_label, brier_train_pos))
+cat(sprintf("Brier/ASE Test  (pos=%s): %.6f\n", pos_label, brier_test_pos))
+
+
+```
+
+
+```{r 16}
+# ============================
+# (Opzionale) Precision-Recall + AUPRC
+# ============================
+pr_train <- pr.curve(scores.class0 = pred_train_prob_pos[y_train_pos == 1],
+                     scores.class1 = pred_train_prob_pos[y_train_pos == 0],
+                     curve = TRUE)
+pr_test  <- pr.curve(scores.class0 = pred_test_prob_pos[y_test_pos == 1],
+                     scores.class1 = pred_test_prob_pos[y_test_pos == 0],
+                     curve = TRUE)
+cat(sprintf("AUPRC Train (pos=%s): %.4f\n", pos_label, pr_train$auc.integral))
+cat(sprintf("AUPRC Test  (pos=%s): %.4f\n", pos_label, pr_test$auc.integral))
+
+```
+
+

@@ -1,0 +1,160 @@
+---
+title: "ada_boost"
+output:
+  pdf_document: default
+  html_document: default
+date: "2025-10-21"
+---
+
+```{r setup, include=TRUE}
+# Librerie
+library(dplyr)
+library(adabag)
+library(rpart)
+library(caret)
+library(pROC)
+setwd("C:\\Users\\nertila.hoxha\\Downloads")
+#data <- read.csv("Kickstarter_2024-12_JOIN_modelli_50k (3).csv")
+data <- read.csv("Kickstarter_2024-12_JOIN_modelli_50k (3).csv",
+                 sep=",", dec = ".",
+                 stringsAsFactors=TRUE, na.strings = "NA", row.names = 1)
+summary(data)
+
+# Rimuovi le colonne 'id' e 'photo_present'
+data$id <- NULL
+data$photo_present <- NULL
+data$created_at_year <- NULL
+library(dplyr)
+data <- data %>%
+  mutate(
+    season = case_when(
+      created_at_month %in% c(12, 1, 2) ~ "Winter",
+      created_at_month %in% c(3, 4, 5)  ~ "Spring",
+      created_at_month %in% c(6, 7, 8)  ~ "Summer",
+      created_at_month %in% c(9, 10, 11) ~ "Autumn",
+      TRUE ~ "Sconosciuto"
+    )
+  )
+#table_cat <- table(data$season, data$state)
+data$created_at_month <- NULL
+names(data)
+data$state <- as.factor(data$state)
+str(data$state)
+
+
+```
+
+
+```{r modello}
+set.seed(1)
+train.index <- sample(1:nrow(data), size = 0.7 * nrow(data))
+train.df <- data[train.index, ]
+test.df  <- data[-train.index, ]
+set.seed(1)
+model.adaboost <- boosting(state ~ ., data = train.df, 
+                           mfinal = 50, 
+                           control = rpart.control(maxdepth = 3))
+summary(model.adaboost)
+
+```
+
+
+
+
+```{r metrics}
+# PREDIZIONE TRAIN SET
+pred.train <- predict.boosting(model.adaboost, newdata = train.df)
+
+# Accuratezza Train
+train.acc <- mean(pred.train$class == train.df$state)
+
+# ASE Train
+ase.train <- mean((as.numeric(pred.train$class) - as.numeric(train.df$state))^2)
+
+# PREDIZIONE TEST SET
+pred.test <- predict.boosting(model.adaboost, newdata = test.df)
+
+# Accuratezza Test
+test.acc <- mean(pred.test$class == test.df$state)
+
+# ASE Test
+ase.test <- mean((as.numeric(pred.test$class) - as.numeric(test.df$state))^2)
+
+# Mostra tutto in una riga
+cat(
+  "Accuratezza Train:", round(train.acc, 4), "|",
+  "ASE Train:", round(ase.train, 4), "|",
+  "Accuratezza Test:", round(test.acc, 4), "|",
+  "ASE Test:", round(ase.test, 4), "\n"
+)
+
+
+```
+```{r plot}
+# PLOT ROC SOLO TEST
+library(pROC)
+
+# --- Predizioni train e test ---
+pred.train <- predict.boosting(model.adaboost, newdata = train.df)
+pred.test  <- predict.boosting(model.adaboost, newdata = test.df)
+
+# Probabilità delle classi
+probs_train <- as.data.frame(pred.train$prob)
+colnames(probs_train) <- levels(train.df$state)
+
+probs_test <- as.data.frame(pred.test$prob)
+colnames(probs_test) <- levels(test.df$state)
+
+# Classe positiva = "0"
+positive_class <- "0"
+
+# ROC e AUC train
+roc_train <- roc(train.df$state, probs_train[[positive_class]], levels = rev(levels(train.df$state)), direction = "<")
+auc_train <- auc(roc_train)
+
+# ROC e AUC test
+roc_test <- roc(test.df$state, probs_test[[positive_class]], levels = rev(levels(test.df$state)), direction = "<")
+auc_test <- auc(roc_test)
+
+# --- Plot ROC nello stesso grafico ---
+plot(roc_train, col = "blue", lwd = 2, main = "ROC Curve - Train & Test", legacy.axes = TRUE)
+lines(roc_test, col = "red", lwd = 2)
+abline(a = 0, b = 1, lty = 2, col = "gray")
+legend("bottomright",
+       legend = c(paste("Train AUC =", round(auc_train,3)),
+                  paste("Test AUC =", round(auc_test,3))),
+       col = c("blue","red"), lwd = 2)
+
+# --- Stampa AUC ---
+cat("Train AUC =", round(auc_train,3), "\n")
+cat("Test AUC  =", round(auc_test,3), "\n")
+
+
+```
+
+
+
+```{r MATRICE}
+library(caret)
+# Predizione della classe finale sul train set
+pred.train <- predict.boosting(model.adaboost, newdata = train.df)
+pred.class <- factor(pred.train$class, levels = levels(train.df$state))
+
+# Predizione della classe finale sul test set
+pred.test <- predict.boosting(model.adaboost, newdata = test.df)
+pred.class <- factor(pred.test$class, levels = levels(test.df$state))
+
+# Matrice di confusione Train
+
+cat("---- Confusion Matrix - TRAIN ----\n")
+conf_mat_train <- confusionMatrix(pred.class, test.df$state)
+print(conf_mat_train)
+
+# Matrice di confusione Test
+
+cat("---- Confusion Matrix - TEST ----\n")
+conf_mat <- confusionMatrix(pred.class, test.df$state)
+print(conf_mat)
+
+```
+

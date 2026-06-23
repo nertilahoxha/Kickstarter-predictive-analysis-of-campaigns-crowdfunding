@@ -1,0 +1,519 @@
+---
+title: "Tree"
+output:
+  pdf_document: default
+  html_document: default
+date: "2025-10-21"
+---
+
+```{r setup, include=TRUE}
+library(rpart)
+library(rpart.plot)
+library(caret)
+library(pROC)
+library(dplyr)
+
+setwd("H:\\Il mio Drive\\Kickstarter_Machine Learning\\coding_R")
+data <- read.csv("Kickstarter_2024-12_JOIN_50k.csv",
+                 sep=",", dec = ".",
+                 stringsAsFactors=TRUE, na.strings = "NA", row.names = 1)
+summary(data)
+head(data)
+```
+
+```{r Dataset Partition}
+data$id <- NULL
+data$photo_present <- NULL
+data$created_at_year <- NULL
+#head(data)
+library(dplyr)
+data <- data %>%
+  mutate(
+    season = case_when(
+      created_at_month %in% c(12, 1, 2) ~ "Winter",
+      created_at_month %in% c(3, 4, 5)  ~ "Spring",
+      created_at_month %in% c(6, 7, 8)  ~ "Summer",
+      created_at_month %in% c(9, 10, 11) ~ "Autumn",
+      TRUE ~ "Sconosciuto"
+    )
+  )
+#print(data$season)
+#table_cat <- table(data$season, data$state)
+data$created_at_month <- NULL
+names(data)
+data$created_at_year <- NULL
+data$state <- as.factor(data$state)
+
+```
+```{r Partition + Modello}
+
+train.index <- sample(1:nrow(data), size = 0.7 * nrow(data))
+train.df <- data[train.index, ]
+test.df  <- data[-train.index, ]
+
+set.seed(1)  
+model.tree <- rpart(state~ ., data = train.df, method = "class")
+#summary(model.tree)
+
+```
+
+```{r Plot}
+# plot tree
+rpart.plot(model.tree, type = 4, extra = 101,
+           split.font = 0.9, ycompress = FALSE, cex = 0.7,
+           main = "Decision Tree - Tutte le variabili")
+pred.tree <- predict(model.tree, newdata = train.df, type = "class")
+pred.tree <- predict(model.tree, newdata = test.df, type = "class")
+
+
+```
+```{r Confusion Matrix}
+# ======================
+# Predizioni e confusion matrices
+# ======================
+
+# Predizioni su TEST
+pred.tree.test <- predict(model.tree, newdata = test.df, type = "class")
+
+# Predizioni su TRAIN
+pred.tree.train <- predict(model.tree, newdata = train.df, type = "class")
+
+# Confusion Matrix TEST
+cat("---- Confusion Matrix - TEST ----\n")
+conf.mat.test <- confusionMatrix(pred.tree.test, test.df$state)
+print(conf.mat.test)
+
+# Confusion Matrix TRAIN
+cat("\n---- Confusion Matrix - TRAIN ----\n")
+conf.mat.train <- confusionMatrix(pred.tree.train, train.df$state)
+print(conf.mat.train)
+
+# Accuratezze
+cat("\nAccuracy TEST:", round(conf.mat.test$overall["Accuracy"], 4))
+cat("\nAccuracy TRAIN:", round(conf.mat.train$overall["Accuracy"], 4))
+
+```
+```{r 1-Albero profondità limitata}
+# Albero con profondità limitata
+rp.control <- rpart.control(cp = 0, minsplit = 20, maxdepth = 3)
+limited.ct <- rpart(state~ ., data = train.df, method = "class", control = rp.control)
+
+par(mfrow = c(2,1))
+rpart.plot(limited.ct, main = "Albero con profondità limitata")
+rpart.plot(model.tree, main = "Albero completo")
+```
+```{r Matrici di Confusione e indicatori}
+# =============================
+# Metriche per 'limited.ct' — classe positiva = "0"
+# =============================
+
+# Allinea i livelli del fattore
+test.df$state  <- factor(test.df$state, levels = levels(train.df$state))
+
+# Classe positiva fissata
+POS_CLASS <- "0"
+cat("Classe positiva usata per le metriche:", POS_CLASS, "\n\n")
+
+# Funzione ASE (Brier score)
+ase <- function(p, y01) mean((p - y01)^2, na.rm = TRUE)
+
+# Funzione per valutazione modello
+eval_tree <- function(model, df, set_name = "TRAIN", pos_class = POS_CLASS) {
+  y_fac   <- df$state
+  pred_cl <- predict(model, newdata = df, type = "class")
+  pred_pb <- predict(model, newdata = df, type = "prob")
+
+  # Probabilità della classe positiva "0"
+  if (!pos_class %in% colnames(pred_pb)) {
+    stop(sprintf("La classe positiva '%s' non è tra le colonne: %s",
+                 pos_class, paste(colnames(pred_pb), collapse = ", ")))
+  }
+
+  p_pos   <- pred_pb[, pos_class, drop = TRUE]
+  y01     <- as.numeric(y_fac == pos_class)
+
+  acc     <- mean(pred_cl == y_fac)
+  ase_val <- ase(p_pos, y01)
+
+  cm <- caret::confusionMatrix(pred_cl, y_fac, positive = pos_class)
+
+  list(
+    set = set_name,
+    Accuracy = acc,
+    ASE = ase_val,
+    CM = cm
+  )
+}
+
+# ---- Calcolo metriche
+res_train <- eval_tree(limited.ct, train.df, "TRAIN", POS_CLASS)
+res_test  <- eval_tree(limited.ct, test.df,  "TEST",  POS_CLASS)
+
+# ---- Stampa confusion matrix (train e test)
+cat("---- Confusion Matrix - TRAIN ----\n")
+print(res_train$CM)
+cat("\n---- Confusion Matrix - TEST ----\n")
+print(res_test$CM)
+
+# ---- Tabella riassuntiva Accuracy/ASE
+metrics <- data.frame(
+  Set = c("TRAIN", "TEST"),
+  Accuracy = c(res_train$Accuracy, res_test$Accuracy),
+  ASE = c(res_train$ASE, res_test$ASE)
+)
+
+cat("\n==== Riepilogo metriche (limited.ct) ====\n")
+print(metrics, row.names = FALSE)
+
+```
+```{r Tuning - mod}
+library(rpart)
+library(caret)
+library(dplyr)
+
+# Assumi che train.df e test.df siano già definiti e che state sia un fattore
+POS_CLASS <- "0"
+
+# Funzione di valutazione (puoi riutilizzare la tua)
+ase <- function(p, y01) mean((p - y01)^2, na.rm = TRUE)
+eval_tree <- function(model, df, set_name = "TRAIN", pos_class = POS_CLASS) {
+  y_fac   <- df$state
+  pred_cl <- predict(model, newdata = df, type = "class")
+  pred_pb <- predict(model, newdata = df, type = "prob")
+  p_pos   <- pred_pb[, pos_class, drop = TRUE]
+  y01     <- as.numeric(y_fac == pos_class)
+  acc     <- mean(pred_cl == y_fac)
+  ase_val <- ase(p_pos, y01)
+  cm <- confusionMatrix(pred_cl, y_fac, positive = pos_class)
+  list(Accuracy = acc, ASE = ase_val, CM = cm)
+}
+
+# Grid manuale di iperparametri
+grid <- expand.grid(
+  cp        = c(0.0005, 0.001, 0.005, 0.01, 0.02),
+  minsplit  = c(10, 20, 40),
+  maxdepth  = c(3, 5, 7)
+)
+
+results <- data.frame()
+
+# Loop sui parametri
+for (i in 1:nrow(grid)) {
+  params <- grid[i, ]
+  ctrl <- rpart.control(cp = params$cp,
+                        minsplit = params$minsplit,
+                        maxdepth = params$maxdepth,
+                        xval = 0)     # <--- Niente cross-validation
+  model <- rpart(state ~ ., data = train.df, method = "class", control = ctrl)
+
+  # Valuta su TRAIN e TEST
+  res_train <- eval_tree(model, train.df, "TRAIN", POS_CLASS)
+  res_test  <- eval_tree(model, test.df,  "TEST",  POS_CLASS)
+
+  results <- rbind(
+    results,
+    data.frame(
+      cp = params$cp,
+      minsplit = params$minsplit,
+      maxdepth = params$maxdepth,
+      Accuracy_train = res_train$Accuracy,
+      Accuracy_test = res_test$Accuracy,
+      ASE_train = res_train$ASE,
+      ASE_test = res_test$ASE
+    )
+  )
+}
+
+# Ordina per performance sul test set
+results <- results %>% arrange(desc(Accuracy_test))
+print(results)
+
+# Seleziona il migliore
+best <- results[which.max(results$Accuracy_test), ]
+best
+
+```
+
+```{r Grafici ASE}
+library(dplyr); library(ggplot2)
+
+# 1) recupera il best dalla tabella completa "results"
+best <- results %>% arrange(desc(Accuracy_test)) %>% slice(1)
+best
+# Deve stampare: cp=5e-04, minsplit=10, maxdepth=7, ecc.
+
+# 2) crea la fetta DIAGNOSTICA: stesse (cp, minsplit) del best, varia solo maxdepth
+diag_df <- results %>%
+  filter(cp == best$cp, minsplit == best$minsplit) %>%
+  arrange(maxdepth) %>%
+  mutate(Err_train = 1 - Accuracy_train,
+         Err_test  = 1 - Accuracy_test)
+
+print(diag_df)        # << verifica numeri dei punti del grafico
+stopifnot(nrow(diag_df) >= 1)
+
+# 3) controlli rapidi di coerenza
+#    - il punto a maxdepth == best$maxdepth deve avere Err_test == 1-Accuracy_test del best
+pt_best <- diag_df %>% filter(maxdepth == best$maxdepth)
+cat("Check Err_test al best depth: atteso =",
+    1 - best$Accuracy_test, " ; grafico = ", pt_best$Err_test, "\n")
+
+# 4) grafico CORRETTO (train/test error rate) e linea al best depth
+ggplot(diag_df, aes(x = maxdepth)) +
+  geom_line(aes(y = Err_train, color = "Train")) +
+  geom_point(aes(y = Err_train, color = "Train")) +
+  geom_line(aes(y = Err_test,  color = "Test")) +
+  geom_point(aes(y = Err_test,  color = "Test")) +
+  geom_vline(xintercept = best$maxdepth, linetype = "dashed") +
+  labs(
+    title = "Error rate (Training vs Test) – fetta al best cp/minsplit",
+    subtitle = paste0("cp = ", best$cp, "  |  minsplit = ", best$minsplit),
+    x = "maxdepth", y = "Error rate", color = "Dataset"
+  ) +
+  theme_minimal(base_size = 13)
+
+
+
+```
+
+```{r Grafici ROC - AUC}
+# --- ROC, AUC e Confusion Matrix per il modello migliore ---
+
+library(pROC)
+
+# 1) Rifitta il modello con i migliori iperparametri trovati
+ctrl_best <- rpart.control(
+  cp       = best$cp,
+  minsplit = best$minsplit,
+  maxdepth = best$maxdepth,
+  xval     = 0
+)
+model_best <- rpart(state ~ ., data = train.df, method = "class", control = ctrl_best)
+
+# 2) Utility per ottenere y01 (1=positiva), p_pos e pred_class
+get_scores <- function(model, df, pos_class = POS_CLASS) {
+  y_fac   <- df$state
+  pb      <- predict(model, newdata = df, type = "prob")
+  p_pos   <- pb[, pos_class, drop = TRUE]
+  y01     <- as.numeric(y_fac == pos_class)
+  pred_cl <- predict(model, newdata = df, type = "class")
+  list(y_fac = y_fac, y01 = y01, p_pos = p_pos, pred_cl = pred_cl)
+}
+
+scr_tr <- get_scores(model_best, train.df, POS_CLASS)
+scr_te <- get_scores(model_best, test.df,  POS_CLASS)
+
+# 3) ROC e AUC
+roc_tr  <- pROC::roc(response = scr_tr$y01, predictor = scr_tr$p_pos, quiet = TRUE)
+roc_te  <- pROC::roc(response = scr_te$y01, predictor = scr_te$p_pos, quiet = TRUE)
+auc_tr  <- pROC::auc(roc_tr)
+auc_te  <- pROC::auc(roc_te)
+
+cat("=== AUC ===\n")
+cat(sprintf("TRAIN AUC: %.4f\n", as.numeric(auc_tr)))
+cat(sprintf("TEST  AUC: %.4f\n\n", as.numeric(auc_te)))
+
+# 4) Matrici di confusione
+cm_tr <- confusionMatrix(scr_tr$pred_cl, scr_tr$y_fac, positive = POS_CLASS)
+cm_te <- confusionMatrix(scr_te$pred_cl, scr_te$y_fac, positive = POS_CLASS)
+
+cat("=== Confusion Matrix - TRAIN ===\n")
+print(cm_tr)
+cat("\n=== Confusion Matrix - TEST ===\n")
+print(cm_te)
+
+# 5) Plot ROC su stesso grafico
+plot(roc_tr, col = "blue", lwd = 2,
+     main = sprintf("ROC Curves - TRAIN vs TEST\nAUC_train = %.3f | AUC_test = %.3f",
+                    as.numeric(auc_tr), as.numeric(auc_te)))
+lines(roc_te, col = "red", lwd = 2, lty = 2)
+
+abline(a = 0, b = 1, lty = 3, col = "gray")
+legend("bottomright",
+       legend = c("TRAIN", "TEST"),
+       col = c("blue", "red"),
+       lty = c(1,2),
+       lwd = 2,
+       bg = "white")
+
+# (Opzionale) Metriche addizionali
+res_tr_best <- eval_tree(model_best, train.df, "TRAIN", POS_CLASS)
+res_te_best <- eval_tree(model_best, test.df,  "TEST",  POS_CLASS)
+cat("\n=== Metriche addizionali ===\n")
+cat(sprintf("TRAIN Accuracy: %.4f | ASE: %.5f\n", res_tr_best$Accuracy, res_tr_best$ASE))
+cat(sprintf("TEST  Accuracy: %.4f | ASE: %.5f\n",  res_te_best$Accuracy, res_te_best$ASE))
+
+```
+```{r MATRICE DI CONFUSIONE TRAIN / TEST}
+
+library(caret)
+
+# Rifitta il modello migliore se non lo hai già fatto
+ctrl_best <- rpart.control(
+  cp       = best$cp,
+  minsplit = best$minsplit,
+  maxdepth = best$maxdepth,
+  xval     = 0
+)
+model_best <- rpart(state ~ ., data = train.df, method = "class", control = ctrl_best)
+
+# Predizioni su TRAIN e TEST
+pred_train <- predict(model_best, newdata = train.df, type = "class")
+pred_test  <- predict(model_best, newdata = test.df,  type = "class")
+
+# ============================
+# MATRICE DI CONFUSIONE - TRAINING
+# ============================
+cat("=== CONFUSION MATRIX - TRAINING SET ===\n")
+cm_train <- confusionMatrix(
+  data = pred_train,
+  reference = train.df$state,
+  positive = POS_CLASS   # classe positiva = "0"
+)
+print(cm_train)
+
+# ============================
+# MATRICE DI CONFUSIONE - TEST
+# ============================
+cat("\n=== CONFUSION MATRIX - TEST SET ===\n")
+cm_test <- confusionMatrix(
+  data = pred_test,
+  reference = test.df$state,
+  positive = POS_CLASS   # classe positiva = "0"
+)
+print(cm_test)
+
+```
+
+```{r ALBERO PROFONDO}
+# Albero profondo + Importanza variabili ---
+rp.control <- rpart.control(cp = 0, minsplit = 1, xval = 10)
+deeper.ct <- rpart(state~ ., data = train.df, method = "class", control = rp.control)
+
+# Importanza variabili
+vi <- data.frame(deeper.ct$variable.importance)
+names(vi)[1] <- 'imp'
+vi$variable <- factor(rownames(vi))
+vi <- vi[order(vi$imp, decreasing = TRUE),]
+
+# Grafico importanza
+ggplot(vi) +
+  geom_segment(aes(x = reorder(variable, imp), y = 0, xend = reorder(variable, imp), yend = imp), alpha = 0.7) +
+  geom_point(aes(x = reorder(variable, imp), y = imp, col = reorder(variable, imp)), size = 4, show.legend = F) +
+  coord_flip() +
+  theme_bw() +
+  labs(title = "Importanza delle variabili (Decision Tree)")
+```
+```{r POST-PRUNING}
+# --- Post-Pruning (One Standard Error Rule) ---
+printcp(deeper.ct)
+plotcp(deeper.ct)
+
+# Tabella dei risultati di cross-validation
+cp.table <- as.data.frame(deeper.ct$cptable)
+names(cp.table)[3] <- "rel_error"
+
+# 1. Individua il modello con errore minimo
+pos.min <- which.min(cp.table$xerror)
+
+# 2. Calcola il massimo errore accettabile (1-SE rule)
+max.err <- cp.table$xerror[pos.min] + cp.table$xstd[pos.min]
+
+# 3. Scegli il CP più grande che mantiene xerror < max.err
+new.cp <- mean(c(
+  cp.table[which(cp.table$xerror < max.err)[1], 'CP'],
+  cp.table[which(cp.table$xerror < max.err)[1] - 1, 'CP']
+))
+
+cat("CP scelto secondo la One-SE Rule:", new.cp, "\n")
+
+# --- Albero potato ---
+pruned <- prune(deeper.ct, cp = new.cp)
+rpart.plot(pruned, main = "Albero potato (ottimizzato)")
+
+# ===============================
+# Valutazione delle performance
+# ===============================
+library(caret)
+
+# --- Predizioni su TRAIN e TEST ---
+pred_train <- predict(pruned, newdata = train.df, type = "class")
+pred_test  <- predict(pruned, newdata = test.df,  type = "class")
+
+# --- MATRICE DI CONFUSIONE TRAINING ---
+cat("\n=== CONFUSION MATRIX - TRAINING SET ===\n")
+cm_train <- confusionMatrix(
+  data = pred_train,
+  reference = train.df$state,
+  positive = POS_CLASS   # definita in precedenza, es. POS_CLASS <- "0"
+)
+print(cm_train)
+
+# --- MATRICE DI CONFUSIONE TEST ---
+cat("\n=== CONFUSION MATRIX - TEST SET ===\n")
+cm_test <- confusionMatrix(
+  data = pred_test,
+  reference = test.df$state,
+  positive = POS_CLASS
+)
+print(cm_test)
+
+# --- Metriche sintetiche ---
+cat("\n=== Metriche sintetiche ===\n")
+cat(sprintf("Train Accuracy: %.4f | Test Accuracy: %.4f\n",
+            cm_train$overall['Accuracy'], cm_test$overall['Accuracy']))
+cat(sprintf("Train Kappa: %.4f | Test Kappa: %.4f\n",
+            cm_train$overall['Kappa'], cm_test$overall['Kappa']))
+cat(sprintf("Train Sensitivity: %.4f | Test Sensitivity: %.4f\n",
+            cm_train$byClass['Sensitivity'], cm_test$byClass['Sensitivity']))
+cat(sprintf("Train Specificity: %.4f | Test Specificity: %.4f\n",
+            cm_train$byClass['Specificity'], cm_test$byClass['Specificity']))
+
+```
+```{r ROC - AUC}
+# ============================
+# ROC + AUC (TRAIN vs TEST sullo stesso grafico)
+# ============================
+library(pROC)
+
+# Probabilità della classe positiva (POS_CLASS, es. "0")
+get_scores <- function(model, df, pos_class = POS_CLASS) {
+  probs <- predict(model, newdata = df, type = "prob")
+  p_pos <- probs[, pos_class, drop = TRUE]
+  y01   <- as.numeric(df$state == pos_class)  # 1 se positivo
+  list(p_pos = p_pos, y01 = y01)
+}
+
+sc_tr <- get_scores(pruned, train.df, POS_CLASS)
+sc_te <- get_scores(pruned, test.df,  POS_CLASS)
+
+# Curva ROC e AUC
+roc_tr <- pROC::roc(response = sc_tr$y01, predictor = sc_tr$p_pos, quiet = TRUE)
+roc_te <- pROC::roc(response = sc_te$y01, predictor = sc_te$p_pos, quiet = TRUE)
+
+auc_tr <- pROC::auc(roc_tr)
+auc_te <- pROC::auc(roc_te)
+
+cat("\n=== AUC (albero potato) ===\n")
+cat(sprintf("TRAIN AUC: %.4f\n", as.numeric(auc_tr)))
+cat(sprintf("TEST  AUC: %.4f\n", as.numeric(auc_te)))
+
+# Plot sovrapposto: TRAIN (blu), TEST (rosso)
+plot(roc_tr,
+     col = "blue", lwd = 2,
+     main = sprintf("ROC - Albero potato (TRAIN vs TEST)\nAUC_train = %.3f | AUC_test = %.3f",
+                    as.numeric(auc_tr), as.numeric(auc_te)))
+lines(roc_te, col = "red", lwd = 2, lty = 2)
+abline(a = 0, b = 1, lty = 3, col = "gray")
+
+legend("bottomright",
+       legend = c("TRAIN", "TEST"),
+       col = c("blue", "red"),
+       lty = c(1, 2), lwd = 2, bg = "white")
+
+```
+
+
+
+
+

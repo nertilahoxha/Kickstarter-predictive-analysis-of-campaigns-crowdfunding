@@ -1,0 +1,308 @@
+---
+title: "knn_tunning"
+output:
+  pdf_document: default
+  html_document: default
+date: "2025-10-21"
+---
+
+```{r setup, include=TRUE}
+# Librerie
+library(caret)
+library(dplyr)
+library(forcats)      # per fct_lump_n
+library(FNN)          # backend knn usato da caret
+library(pROC)
+setwd("C:\\Users\\nertila.hoxha\\Downloads")
+#data <- read.csv("Kickstarter_2024-12_JOIN_modelli_50k (3).csv")
+data <- read.csv("Kickstarter_2024-12_JOIN_modelli_50k (3).csv",
+                 sep=",", dec = ".",
+                 stringsAsFactors=TRUE, na.strings = "NA", row.names = 1)
+ #summary(data)
+
+# Rimuovi le colonne 'id' e 'photo_present'
+data$id <- NULL
+data$photo_present <- NULL
+data$created_at_year <- NULL
+library(dplyr)
+data <- data %>%
+  mutate(
+    season = case_when(
+      created_at_month %in% c(12, 1, 2) ~ "Winter",
+      created_at_month %in% c(3, 4, 5)  ~ "Spring",
+      created_at_month %in% c(6, 7, 8)  ~ "Summer",
+      created_at_month %in% c(9, 10, 11) ~ "Autumn",
+      TRUE ~ "Sconosciuto"
+    )
+  )
+#table_cat <- table(data$season, data$state)
+data$created_at_month <- NULL
+names(data)
+data$state <- as.factor(data$state)
+str(data$state)
+```
+
+
+```{r partizione}
+idx <- createDataPartition(data$state, p = 0.7, list = FALSE)
+train.df <- data[idx, ]
+test.df  <- data[-idx, ]
+
+
+```
+
+```{r}
+# --- Pulizia/feature engineering minimi
+# Collassa sottocategorie rare (es. tieni le 30 più frequenti)
+# Collassa sottocategorie rare (es. tieni le 15 più frequenti)
+train.df$slug_sub_category <- fct_lump_n(train.df$slug_sub_category, n = 15, other_level = "Other")
+test.df$slug_sub_category  <- fct_lump_n(test.df$slug_sub_category,  n = 15, other_level = "Other")
+
+train.df$country <- fct_lump_n(train.df$country, n = 5, other_level = "Other")
+test.df$country  <- fct_lump_n(test.df$country,  n = 5, other_level = "Other")
+# Allinea i livelli del test set con il training set
+test.df$slug_sub_category <- factor(test.df$slug_sub_category,
+                                    levels = levels(train.df$slug_sub_category))
+test.df$country <- factor(test.df$country,
+                                    levels = levels(train.df$country))
+
+
+train.df$state <- as.factor(train.df$state)
+test.df$state  <- as.factor(test.df$state)
+
+# --- One-hot encoding SOLO su training, poi applicato al test
+dummies <- dummyVars(state ~ ., data = train.df, fullRank = TRUE)
+X_train <- predict(dummies, newdata = train.df) %>% as.data.frame()
+X_test  <- predict(dummies, newdata = test.df)  %>% as.data.frame()
+
+y_train <- train.df$state
+y_test  <- test.df$state
+X_train$slug_sub_category <- NULL
+X_test$slug_sub_category <- NULL
+X_train$slug_category <- NULL
+X_test$slug_category <- NULL
+
+```
+
+
+```{r preprocess}
+# --- Trasformazioni + standardizzazione (no scaling dei binari 0/1 se vuoi)
+# Opzione A (consigliata): Yeo-Johnson (gestisce zeri/negativi) + center/scale
+preProc <- preProcess(X_train,
+                      method = c("YeoJohnson","center","scale"))
+# --- Trasformazioni + standardizzazione
+X_train_s <- predict(preProc, X_train)
+X_test_s  <- predict(preProc, X_test)
+# Sostituisci eventuali celle vuote con 0
+X_train_s[is.na(X_train_s)] <- 0
+X_train_s[X_train_s == ""] <- 0
+
+X_test_s[is.na(X_test_s)] <- 0
+X_test_s[X_test_s == ""] <- 0
+```
+
+Note that the `echo = FALSE` parameter was added to the code chunk to prevent printing of the R code that generated the plot.
+```{r KNN}
+
+library(class)
+library(FNN)
+library(proxy)
+
+# Trasforma i factor in numeri per calcolare MSE/ASE
+y_train_num <- as.numeric(y_train)
+y_test_num  <- as.numeric(y_test)
+
+# Lista delle metriche
+metrics <- c("euclidean", "manhattan", "cosine")
+
+# Data frame per salvare i risultati
+results <- data.frame()
+
+for(metric in metrics){
+  cat("\n--- Metric:", metric, "---\n")
+  
+  for(k in 1:20){
+    if(metric == "cosine"){
+      normalize <- function(x) x / sqrt(rowSums(x^2))
+      X_train_n <- normalize(as.matrix(X_train_s))
+      X_test_n  <- normalize(as.matrix(X_test_s))
+      
+      pred_train <- class::knn(train = X_train_n, test = X_train_n, cl = y_train, k = k)
+      pred_test  <- class::knn(train = X_train_n, test = X_test_n, cl = y_train, k = k)
+      
+    } else if(metric == "manhattan"){
+      pred_train <- FNN::knn(train = X_train_s, test = X_train_s, cl = y_train, k = k, algorithm = "cover_tree")
+      pred_test  <- FNN::knn(train = X_train_s, test = X_test_s, cl = y_train, k = k, algorithm = "cover_tree")
+      
+    } else { # euclidean
+      pred_train <- FNN::knn(train = X_train_s, test = X_train_s, cl = y_train, k = k, algorithm = "cover_tree")
+      pred_test  <- FNN::knn(train = X_train_s, test = X_test_s, cl = y_train, k = k, algorithm = "cover_tree")
+    }
+    
+    # Calcolo accuracy
+    acc_train <- mean(pred_train == y_train)
+    acc_test  <- mean(pred_test == y_test)
+    
+    # Calcolo ASE (Mean Squared Error sulle etichette numeriche)
+    ase_train <- mean((as.numeric(pred_train) - y_train_num)^2)
+    ase_test  <- mean((as.numeric(pred_test) - y_test_num)^2)
+    
+    # Stampa immediata
+    cat("k =", k, 
+        "- Accuracy Train:", round(acc_train,4),
+        "- Accuracy Test:", round(acc_test,4),
+        "- ASE Train:", round(ase_train,4),
+        "- ASE Test:", round(ase_test,4), "\n")
+    
+    # Salva nel data.frame
+    results <- rbind(results,
+                     data.frame(Metric = metric,
+                                k = k,
+                                Accuracy_Train = acc_train,
+                                Accuracy_Test = acc_test,
+                                ASE_Train = ase_train,
+                                ASE_Test = ase_test))
+  }
+}
+```
+IL MODELLO MIGLIORE 
+```{r modello migliore}
+# Miglior combinazione basata sulla test accuracy
+best_row <- results[which.max(results$Accuracy_Test), ]
+cat("\nMiglior combinazione trovata: Metric =", best_row$Metric,
+    ", k =", best_row$k,
+    "-> Accuracy Train =", round(best_row$Accuracy_Train,4),
+    ", Accuracy Test =", round(best_row$Accuracy_Test,4),
+    ", ASE Train =", round(best_row$ASE_Train,4),
+    ", ASE Test =", round(best_row$ASE_Test,4), "\n")
+```
+ase grafico
+```{r ase}
+unique(results_long$Metric)
+
+library(ggplot2)
+library(reshape2)
+
+# Calcolo dell'Error Rate
+results$ErrorRate_Train <- 1 - results$Accuracy_Train
+results$ErrorRate_Test  <- 1 - results$Accuracy_Test
+col1 <- rgb(174,197,152,alpha = 200, maxColorValue = 255)
+col2 <- rgb(201,175,56,alpha = 100, maxColorValue = 255)
+# Trasformiamo i dati in formato lungo per ggplot
+results_long <- melt(results,
+                     id.vars = c("Metric", "k"),
+                     measure.vars = c("ErrorRate_Train", "ErrorRate_Test"),
+                     variable.name = "Set",
+                     value.name = "ErrorRate")
+
+# Rinominiamo per chiarezza
+results_long$Set <- factor(results_long$Set, levels = c("ErrorRate_Train", "ErrorRate_Test"),
+                           labels = c("Train", "Test"))
+
+# Grafico
+ggplot(results_long, aes(x = k, y = ErrorRate, color = Metric, linetype = Set)) +
+  geom_line(size = 1) +
+  geom_point(aes(shape = Metric), size = 3) +
+  scale_color_manual(values = c("euclidean" = "red", "manhattan" = col1, "cosine" = col2)) +
+  scale_x_continuous(breaks = 1:20) +
+  labs(title = "KNN Error Rate per diverse distanze",
+       x = "Numero di vicini (k)",
+       y = "Error Rate") +
+  theme_minimal() +
+  theme(text = element_text(size = 14))
+
+```
+altro grafico
+```{r ROC E AUC}
+# ---- ROC, AUC e Confusion Matrix per il miglior modello ----
+library(pROC)
+library(caret)
+
+best_metric <- as.character(best_row$Metric)
+best_k <- best_row$k
+
+cat("\nCalcolo ROC, AUC e Confusion Matrix per il modello migliore: Metric =", best_metric, ", k =", best_k, "\n")
+
+# Se necessario, normalizza per la metrica cosine
+if(best_metric == "cosine"){
+  normalize <- function(x) x / sqrt(rowSums(x^2))
+  X_train_best <- normalize(as.matrix(X_train_s))
+  X_test_best  <- normalize(as.matrix(X_test_s))
+} else {
+  X_train_best <- as.matrix(X_train_s)
+  X_test_best  <- as.matrix(X_test_s)
+}
+
+# --- Predizioni TRAIN ---
+set.seed(123)
+pred_train_best <- FNN::knn(
+  train = X_train_best,
+  test = X_train_best,
+  cl = y_train,
+  k = best_k,
+  prob = TRUE,
+  algorithm = "cover_tree"
+)
+
+# --- Predizioni TEST ---
+pred_test_best <- FNN::knn(
+  train = X_train_best,
+  test = X_test_best,
+  cl = y_train,
+  k = best_k,
+  prob = TRUE,
+  algorithm = "cover_tree"
+)
+
+# --- ROC e AUC per entrambe (classe positiva = "0") ---
+positive_class <- "0"
+
+# Probabilità positive (per pROC serve vettore numerico)
+prob_train <- attr(pred_train_best, "prob")
+prob_train_pos <- ifelse(pred_train_best == positive_class, prob_train, 1 - prob_train)
+
+prob_test <- attr(pred_test_best, "prob")
+prob_test_pos <- ifelse(pred_test_best == positive_class, prob_test, 1 - prob_test)
+
+roc_train <- roc(response = y_train,
+                 predictor = prob_train_pos,
+                 levels = rev(levels(y_train)),
+                 direction = "<")
+
+roc_test <- roc(response = y_test,
+                predictor = prob_test_pos,
+                levels = rev(levels(y_test)),
+                direction = "<")
+
+auc_train <- auc(roc_train)
+auc_test <- auc(roc_test)
+
+# --- Plot ROC (train e test nello stesso grafico) ---
+plot(roc_train, col = "blue", lwd = 3, main = paste("ROC Curve -", best_metric, "(k =", best_k, ")"))
+lines(roc_test, col = "red", lwd = 3)
+abline(a = 0, b = 1, lty = 2, col = "gray")
+legend("bottomright",
+       legend = c(
+         paste("Train AUC =", round(auc_train, 4)),
+         paste("Test AUC  =", round(auc_test, 4))
+       ),
+       col = c("blue", "red"), lwd = 3, bty = "n")
+
+# --- Confusion Matrices ---
+cat("\n===== RISULTATI FINALI =====\n")
+cat("Metrica migliore:", best_metric, "\n")
+cat("Numero di vicini (k):", best_k, "\n")
+cat("AUC Train:", round(auc_train, 4), "\n")
+cat("AUC Test :", round(auc_test, 4), "\n\n")
+
+cat("---- Confusion Matrix - TRAIN ----\n")
+cm_train <- confusionMatrix(pred_train_best, y_train, positive = "0")
+print(cm_train)
+
+cat("\n---- Confusion Matrix - TEST ----\n")
+cm_test <- confusionMatrix(pred_test_best, y_test, positive = "0")
+print(cm_test)
+
+
+```
+
